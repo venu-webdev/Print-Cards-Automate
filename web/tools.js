@@ -117,7 +117,8 @@ function viewZoom({stage, canvas, redraw, active = () => true}) {
 
 /* drop a photo anywhere on the page */
 function dropPhotos(stage, onFile) {
-  document.addEventListener('dragover', e => { e.preventDefault(); stage.classList.add('dropping'); });
+  const hasFiles = e => !!e.dataTransfer && Array.prototype.includes.call(e.dataTransfer.types || [], 'Files');
+  document.addEventListener('dragover', e => { if (!hasFiles(e)) return; e.preventDefault(); stage.classList.add('dropping'); });
   document.addEventListener('dragleave', e => { if (!e.relatedTarget) stage.classList.remove('dropping'); });
-  document.addEventListener('drop', e => { e.preventDefault(); stage.classList.remove('dropping'); if (e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]); });
+  document.addEventListener('drop', e => { if (!hasFiles(e)) return; e.preventDefault(); stage.classList.remove('dropping'); if (e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]); });
 }

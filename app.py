@@ -37,7 +37,13 @@ DEFAULT_SETTINGS = {
     "network_pin": "",         # PIN other PCs must enter (this PC never needs it)
     "type_names": {},          # the shop's own names for the card types, e.g. {"pmjay": "Arogyasri"}
     "print_look": True,        # bake the Epson "Landscape" look into every card so you print with the
+    "look_style": "natural",   # which look: "natural" (true colours) or "vivid" (the earlier, punchier one)
 }                              # printer's Auto Correction OFF (see apf.py) - shared, toggle in Settings
+# The Landscape look is adaptive, so it helps flat scans / photos but DISTORTS clean cards that are
+# rendered from a crisp PDF: the PAN back (a flat mid-blue) gets stretched into bright cyan, while the
+# PAN front needs nothing. So these already-correct card types keep their original colour even when the
+# look is on (the front looked the same with or without it anyway).
+LOOK_SKIP_TYPES = {"pan"}
 # PAN back hologram sticker brightness, A (scan as is) .. F (brightest). New cards start at
 # pan_rc.HOLOGRAM_DEFAULT ("E"); each card is changed on its back side in the exports list.
 HOLOGRAM_LEVELS = ("A", "B", "C", "D", "E", "F")       # same keys as pan_rc.HOLOGRAM_LEVELS
@@ -67,7 +73,7 @@ PROCESS_LOCK = threading.Lock()   # one PDF at a time (CPU heavy)
 #   shop_settings.json  (in git)    the shop's shared choices - every PC gets them with `git pull`
 #   settings.json       (not in git) this PC's own changes only: save folder, network sharing / PIN, ...
 SHOP_SETTINGS_FILE = ROOT / "shop_settings.json"
-SHOP_KEYS = ("auto_save", "name_pattern", "extension", "pan_front", "type_names", "print_look")   # never a PC path or the PIN
+SHOP_KEYS = ("auto_save", "name_pattern", "extension", "pan_front", "type_names", "print_look", "look_style")   # never a PC path or the PIN
 
 
 def _shop_defaults():
@@ -204,14 +210,36 @@ def public(meta):
     """What the website gets for one job."""
     return {k: meta.get(k) for k in ("job", "source", "sides", "type", "type_name", "details", "ref", "has_photo",
                                      "has_pdf", "ration", "done_at", "names", "edited", "saved", "v",
-                                     "photo_box", "adjust", "hologram", "pan_front", "scan")}
+                                     "photo_box", "adjust", "hologram", "pan_front", "scan", "needs_edit")}
 
 
-_LOOK_CACHE = OrderedDict()                          # (job_id, side, mtime_ns) -> look-applied jpeg bytes
+_LOOK_CACHE = OrderedDict()                          # (job_id, side, mtime_ns, style) -> look-applied jpeg bytes
+
+
+# ONE colour pipeline for every card:   <Side>.orig.jpeg --adjust--> <Side>.jpeg --print look--> output
+# The print look is applied ONLY at output time (get_image) and ONLY through look_style()/finish_look(), and
+# the Adjust window's live preview runs the very same finish_look() - so what the Adjust window shows is
+# exactly what the card preview, Save, ZIP, A4 and every printer get. Never apply the look anywhere else.
+def look_style(job):
+    """The print-look style for this card, or None when its colour is used exactly as it is:
+    look off in Settings, an already-correct type (PAN), or a PDF job (laminated Aadhaar sheets, passport
+    photos) - those print from their PDF, which never gets the look, so their previews must not either."""
+    st = load_settings()
+    if not st.get("print_look", True) or job.get("type") in LOOK_SKIP_TYPES or job.get("has_pdf"):
+        return None
+    return st.get("look_style", "natural")
+
+
+def finish_look(img, style):
+    """PIL image -> PIL RGB image with the print look (unchanged when style is None)."""
+    if not style:
+        return img.convert("RGB")
+    import apf
+    return apf.apply_look(img, style)
 
 
 def get_image(job_id, side, look=True):
-    """The card side's JPEG bytes. When the shop's "print_look" is on, the Epson "Landscape" look is
+    """The card side's JPEG bytes, exactly as it prints. When the shop's "print_look" is on, the look is
     baked in here (see apf.py), so every output - preview, download, A4, ZIP, Epson / photo printing -
     gets the same colour and the printer runs with its own Auto Correction OFF. Cached per file."""
     job = get_job(job_id)
@@ -222,20 +250,20 @@ def get_image(job_id, side, look=True):
         raw = p.read_bytes()
     except OSError:
         abort(404)
-    if not look or not load_settings().get("print_look", True):
+    style = look_style(job) if look else None
+    if not style:
         return raw
     try:
-        key = (job_id, side, p.stat().st_mtime_ns)
+        key = (job_id, side, p.stat().st_mtime_ns, style)
     except OSError:
         key = None
     if key and key in _LOOK_CACHE:
         _LOOK_CACHE.move_to_end(key)
         return _LOOK_CACHE[key]
     try:
-        import apf
         from PIL import Image
         buf = io.BytesIO()
-        make_cards.save_jpeg(apf.landscape_look(Image.open(io.BytesIO(raw))), buf)
+        make_cards.save_jpeg(finish_look(Image.open(io.BytesIO(raw)), style), buf)
         data = buf.getvalue()
     except Exception:
         return raw                                  # never fail a print over the look
@@ -489,6 +517,8 @@ def api_set_settings():
     if s.get("extension") not in (".jpeg", ".jpg"):
         s["extension"] = ".jpeg"
     s["print_look"] = bool(s.get("print_look", True))
+    if s.get("look_style") not in ("natural", "vivid"):
+        s["look_style"] = "natural"
     s.pop("pan_hologram", None)                     # old setting (now chosen per card)
     names = s.get("type_names") if isinstance(s.get("type_names"), dict) else {}
     s["type_names"] = {k: " ".join(str(v).split())[:24] for k, v in names.items()
@@ -645,9 +675,15 @@ def api_jobs_delete():
 
 @app.get("/api/image/<job_id>/<side>")
 def api_image(job_id, side):
-    data = get_image(job_id, side)
-    resp = send_file(io.BytesIO(data), mimetype="image/jpeg")
-    resp.headers["Cache-Control"] = "max-age=3600"
+    # The URL only carries the card version, so a Settings change (look on/off, style) would leave the
+    # browser showing the old colour for an hour. Revalidate every time with an ETag of version + look.
+    job = get_job(job_id)
+    tag = f'{job_id}-{side}-{job.get("v", 0)}-{look_style(job) or "raw"}'
+    if request.if_none_match.contains(tag):
+        return "", 304, {"ETag": f'"{tag}"', "Cache-Control": "no-cache"}
+    resp = send_file(io.BytesIO(get_image(job_id, side)), mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.set_etag(tag)
     return resp
 
 
@@ -1045,8 +1081,31 @@ def api_scan_upload():
     f = request.files.get("file")
     if not f:
         return jsonify({"error": "Choose an image or PDF of the card"}), 400
+    raw = f.read()
+
+    def _full(im):
+        return [[0, 0], [im.width, 0], [im.width, im.height], [0, im.height]]
+
+    ready = []                                           # ready-made card faces embedded in the PDF
     try:
-        imgs = scan.load_any(f.read())
+        if scan.is_pdf(raw):
+            ready = scan.pdf_cards(raw)
+    except Exception:
+        ready = []
+    if ready:                                            # use them directly - no detect / crop / deframe
+        rsids = [_scan_put(im) for im in ready]
+        pages = [{"id": sid, "w": im.width, "h": im.height, "corners": _full(im), "found": True,
+                  "ready": True, "defaults": {**scan.DEFAULTS, "trim": 0, "deframe": False}}
+                 for sid, im in zip(rsids, ready)]
+        auto = {}
+        for side, i in (("Front", 0), ("Back", 1)):
+            if i < len(ready):
+                auto[side] = {"id": rsids[i], "w": ready[i].width, "h": ready[i].height,
+                              "corners": [[float(x), float(y)] for x, y in _full(ready[i])], "framed": False}
+        return jsonify({"pages": pages, "auto": auto, "ready": True})
+
+    try:
+        imgs = scan.load_any(raw)
     except Exception:
         return jsonify({"error": "Could not read that file - use a JPG, PNG, or PDF"}), 400
     if not imgs:
@@ -1099,10 +1158,12 @@ def api_scan_src(sid):
 
 @app.post("/api/scan/preview/<sid>")
 def api_scan_preview(sid):
-    """{corners, rot, trim, auto, br, ct, sat, sharp} -> the straightened card (JPEG)"""
+    """{corners, rot, trim, auto, br, ct, sat, sharp, type} -> the straightened card (JPEG)"""
     import scan
     img = _scan_get(sid)
-    st = _scan_state(request.get_json(force=True, silent=True), img)
+    body = request.get_json(force=True, silent=True) or {}
+    st = _scan_state(body, img)
+    st["edge"] = make_cards.EDGE_SCALE.get(body.get("type"), 1.0)     # same edge expansion as the template
     full = request.args.get("full")
     card = scan.make(img, st) if full else scan.make(img, st, (scan.CARD_W // 2 * 2, scan.CARD_H // 2 * 2))
     buf = io.BytesIO()
@@ -1116,11 +1177,20 @@ def api_scan_preview(sid):
 def api_scan_add():
     """{"sides": {"Front": {id, corners, ...}, "Back": {...} (optional)}, "type": card type, "name": ...,
         "job": <id> to update that scanned card instead of adding a new one}"""
-    import scan
     body = request.get_json(force=True, silent=True) or {}
+    out, code = _scan_add_core(body)
+    return jsonify(out), code
+
+
+def _scan_add_core(body):
+    """Make the finished card(s) from the given sides + settings and store them as a job. Shared by the
+    scan tool's "Add to exports" (api_scan_add) and the auto-process flow (api_scan_auto). A truthy
+    body["needs_edit"] marks a new job as auto-cropped-but-unsure, so the list can flag it for a quick
+    adjust; re-exporting from the editor (body["job"] set) always clears that flag. Returns (dict, code)."""
+    import scan
     sides_in = body.get("sides") or {}
     if not isinstance(sides_in, dict) or "Front" not in sides_in:
-        return jsonify({"error": "Add the front of the card first"}), 400
+        return {"error": "Add the front of the card first"}, 400
     ctype = body.get("type") if body.get("type") in SCAN_TYPES else "scan"
     name = " ".join(str(body.get("name") or "").split())[:60]
     made, states, sources = {}, {}, {}
@@ -1130,6 +1200,7 @@ def api_scan_add():
             continue
         img = _scan_get(s.get("id"))
         st = _scan_state(s, img)
+        st["edge"] = make_cards.EDGE_SCALE.get(ctype, 1.0)            # same edge expansion the template uses
         made[side] = scan.make(img, st)
         states[side] = st
         sources[side] = SCAN_TMP / f"{s['id']}.jpg"
@@ -1166,11 +1237,11 @@ def api_scan_add():
                 for side, card in made.items():
                     _replace_side(job_id, job, side, card)   # keeps a colour adjustment made in the card window
                 job.update(sides=list(made), type=ctype, type_name=type_name, source=name or "Scanned card",
-                           details={**(job.get("details") or {}), **details})
+                           details={**(job.get("details") or {}), **details}, needs_edit=False)
                 _write_meta(job_id, job)
         except OSError as e:
-            return jsonify({"error": f"Could not store the card on disk: {e}"}), 500
-        return jsonify(public(job))
+            return {"error": f"Could not store the card on disk: {e}"}, 500
+        return public(job), 200
 
     images = {}
     for side, card in made.items():
@@ -1181,7 +1252,8 @@ def api_scan_add():
     meta = {"job": job_id, "source": name or "Scanned card", "sides": list(images), "type": ctype, "type_name": type_name,
             "details": details, "ref": avatar.new_ref(), "has_photo": False, "has_pdf": False, "ration": None,
             "done_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "names": {}, "edited": {}, "saved": False, "v": 0,
-            "photo_box": {}, "adjust": {}, "hologram": None, "pan_front": None, "scan": True}
+            "photo_box": {}, "adjust": {}, "hologram": None, "pan_front": None, "scan": True,
+            "needs_edit": bool(body.get("needs_edit"))}
     try:
         job_dir(job_id).mkdir(parents=True, exist_ok=True)
         _write_images(job_id, images)
@@ -1189,10 +1261,95 @@ def api_scan_add():
         _write_meta(job_id, meta)
     except OSError as e:
         shutil.rmtree(job_dir(job_id), ignore_errors=True)
-        return jsonify({"error": f"Could not store the card on disk: {e}"}), 500
+        return {"error": f"Could not store the card on disk: {e}"}, 500
     with JOBS_LOCK:
         JOBS[job_id] = meta
-    return jsonify(public(meta))
+    return public(meta), 200
+
+
+@app.post("/api/scan/auto")
+def api_scan_auto():
+    """Auto-process a scanned card the way /api/process handles the other types: read the file, find the
+    card(s), straighten and store a finished job - no editor step. The job is always created so it lands
+    in the exports list; when detection is not confident (scan.confident) the job is flagged
+    needs_edit=True so the list can show "Needs adjusting" with an Adjust button (the normal scan Edit).
+    Returns the same job shape as /api/process. "file" + "card_type" (form)."""
+    import scan
+    f = request.files.get("file")
+    ctype = request.form.get("card_type") or "scan"
+    if ctype not in SCAN_TYPES:
+        ctype = "scan"
+    if not f:
+        return jsonify({"error": "Choose an image or PDF of the card"}), 400
+    raw = f.read()
+    name = Path(f.filename or "").stem
+
+    def _full(im):
+        return [[0, 0], [im.width, 0], [im.width, im.height], [0, im.height]]
+
+    cand = {}                                        # side -> {id, corners, deframe, trim, conf}
+
+    def _add(side, sid, corners, framed, conf, trim=None):
+        c = {"id": sid, "corners": [[float(x), float(y)] for x, y in corners],
+             "deframe": bool(framed), "conf": bool(conf)}
+        if trim is not None:
+            c["trim"] = trim
+        cand[side] = c
+
+    ready = []
+    try:
+        if scan.is_pdf(raw):
+            ready = scan.pdf_cards(raw)
+    except Exception:
+        ready = []
+
+    if ready:                                        # card faces embedded in the PDF - exact, no crop
+        for side, i in (("Front", 0), ("Back", 1)):
+            if i < len(ready):
+                im = ready[i]
+                _add(side, _scan_put(im), _full(im), False, True, trim=0)
+    else:
+        try:
+            imgs = scan.load_any(raw)
+        except Exception:
+            return jsonify({"error": "Could not read that file - use a JPG, PNG, or PDF"}), 400
+        if not imgs:
+            return jsonify({"error": "That file has no pages"}), 422
+        if len(imgs) == 1:                           # one page: maybe a front + back printed together
+            sid = _scan_put(imgs[0])
+            found = scan.find_cards(imgs[0], max_n=2)
+            if found:
+                for side, i in (("Front", 0), ("Back", 1)):
+                    if i < len(found):
+                        c = found[i]
+                        _add(side, sid, c["corners"], c["framed"], scan.confident(imgs[0], c["corners"], True))
+            else:
+                q, fnd = scan.find_card(imgs[0])
+                _add("Front", sid, q.tolist(), scan.has_frame(imgs[0], q) if fnd else False,
+                     scan.confident(imgs[0], q, fnd))
+        else:                                        # several pages: page 1 = front, page 2 = back
+            for side, i in (("Front", 0), ("Back", 1)):
+                if i >= len(imgs):
+                    continue
+                im = imgs[i]
+                sid = _scan_put(im)
+                detect = len(imgs) <= 3
+                q, fnd = scan.find_card(im) if detect else (None, False)
+                if fnd:
+                    corners = q.tolist()
+                    _add(side, sid, corners, scan.has_frame(im, corners), scan.confident(im, corners, True))
+                else:
+                    _add(side, sid, _full(im), False, False)
+
+    if "Front" not in cand:
+        return jsonify({"error": "No card found in that file"}), 422
+
+    needs_edit = not all(c["conf"] for c in cand.values())
+    body = {"type": ctype, "name": name, "needs_edit": needs_edit, "sides": {
+        side: {k: c[k] for k in ("id", "corners", "deframe") if k in c} | ({"trim": c["trim"]} if "trim" in c else {})
+        for side, c in cand.items()}}
+    out, code = _scan_add_core(body)
+    return jsonify(out), code
 
 
 @app.get("/api/scan/job/<job_id>")
@@ -1416,12 +1573,15 @@ def _one_page(doc, i):
 
 @app.get("/api/adjust/<job_id>/<side>")
 def api_adjust_preview(job_id, side):
-    """Preview only (nothing saved): ?brightness=..&contrast=..&saturation=..&sharpness=..&box=x0,y0,x1,y1"""
-    if get_job(job_id).get("has_pdf"):
+    """Preview only (nothing saved): ?brightness=..&contrast=..&saturation=..&sharpness=..&box=x0,y0,x1,y1
+    Shows the card exactly as it will print: the adjustment, then the same print look as get_image."""
+    job = get_job(job_id)
+    if job.get("has_pdf"):
         img = _lam_preview(job_id, side, _adj_params(request.args))
     else:
         src = _adjust_source(job_id, side)
         img = apply_adjust(src, _adj_params(request.args), _adj_box(request.args.get("box"), src.size))
+    img = finish_look(img, look_style(job))
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=90)
     resp = send_file(io.BytesIO(buf.getvalue()), mimetype="image/jpeg")

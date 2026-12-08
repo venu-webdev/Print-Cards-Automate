@@ -13,12 +13,14 @@ from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 CARD_W, CARD_H = 1016, 638
 CARD_RATIO = CARD_W / CARD_H            # 1.586 (ID-1)
 DETECT_PX = 1000                        # detection works on a copy this big (long side)
-MAX_SOURCE_PX = 4200                    # bigger photos are scaled down when uploaded
-DEFAULTS = {"rot": 0, "trim": 2, "auto": True, "br": 0, "ct": 0, "sat": 0, "sharp": 25, "deframe": False}
+MAX_SOURCE_PX = 6000                    # bigger photos / renders are scaled down (keeps vector cards crisp)
+DEFAULTS = {"rot": 0, "trim": 2, "auto": True, "br": 0, "ct": 0, "sat": 0, "sharp": 25, "deframe": False, "edge": 1.0}
 
 
 MAX_PDF_PAGES = 15                      # render at most this many pages of a PDF
-PDF_DPI = 300                           # render PDFs at this resolution (then capped by MAX_SOURCE_PX)
+PDF_DPI = 600                           # render PDFs this sharp - vector cards (selectable text / lines) stay
+PDF_DPI_MANY = 300                      # crisp; a card fills only part of a page, so it needs the detail.
+PDF_DPI_FEW = 3                         # ...but drop to PDF_DPI_MANY beyond this many pages, to bound memory
 
 
 def is_pdf(data):
@@ -45,13 +47,58 @@ def render_pdf(data):
     Rendering the page is the one path that handles every kind - what you see is what you crop."""
     import pymupdf
     doc = pymupdf.open(stream=data, filetype="pdf")
+    dpi = PDF_DPI if min(doc.page_count, MAX_PDF_PAGES) <= PDF_DPI_FEW else PDF_DPI_MANY
     pages = []
     for i, page in enumerate(doc):
         if i >= MAX_PDF_PAGES:
             break
-        pix = page.get_pixmap(dpi=PDF_DPI, alpha=False)
+        pix = page.get_pixmap(dpi=dpi, alpha=False)
         pages.append(_fit(Image.frombytes("RGB", (pix.width, pix.height), pix.samples)))
     return pages
+
+
+def pdf_cards(data, min_px=700, ratio_tol=0.13, max_margin=0.045):
+    """Ready-made card faces EMBEDDED in a PDF (e.g. an official PVC rice-card / card download, where the
+    page already holds the finished front & back images). Returns those exact images - the card, full-bleed,
+    nothing to crop - as upright landscape RGB, ordered top-to-bottom then left-to-right by where they sit on
+    the page. [] when the PDF has no such ready-made card image (then render + detect is used instead)."""
+    import io as _io
+    import pymupdf
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    out = []
+    for page in doc:
+        place = {}
+        try:
+            for b in page.get_image_info(xrefs=True):
+                place.setdefault(b.get("xref"), b.get("bbox"))
+        except Exception:
+            pass
+        for img in page.get_images(full=True):
+            xref = img[0]
+            try:
+                pil = Image.open(_io.BytesIO(doc.extract_image(xref)["image"])).convert("RGB")
+            except Exception:
+                continue
+            W, H = pil.size
+            if min(W, H) < min_px:
+                continue
+            if abs(max(W, H) / min(W, H) - CARD_RATIO) > ratio_tol:   # not an ID-1 card shape
+                continue
+            a = np.asarray(pil)
+            nw = ~((a > 240).all(2))
+            rows = np.where(nw.any(1))[0]
+            cols = np.where(nw.any(0))[0]
+            if not len(rows) or not len(cols):
+                continue
+            if max(rows[0], H - 1 - rows[-1], cols[0], W - 1 - cols[-1]) / max(W, H) > max_margin:
+                continue                                              # not full-bleed -> not a ready card face
+            if H > W:
+                pil = pil.rotate(90, expand=True)
+            bb = place.get(xref)
+            key = (round(bb[1] / 20), bb[0]) if bb else (len(out), 0)
+            out.append((key, pil))
+    out.sort(key=lambda t: t[0])
+    return [p for _, p in out]
 
 
 def load_any(data):
@@ -157,7 +204,7 @@ def _scored_quads(img):
 def _refine(a, q_small, k):
     q = np.asarray(q_small, np.float32) / k
     q = _fit_edges(a, q, int(12 / k) + 6)             # wide search first (rounded corners pull the rough answer in)
-    return _fit_edges(a, q, int(3 / k) + 4)           # then tight around the lines found
+    return _fit_edges(a, q, int(3 / k) + 4)           # then tight around the lines found (flush to the card edge)
 
 
 def find_card(img):
@@ -169,6 +216,30 @@ def find_card(img):
         q = np.array([[W * m, H * m], [W * (1 - m), H * m], [W * (1 - m), H * (1 - m)], [W * m, H * (1 - m)]], np.float32)
         return order_corners(q), False
     return _refine(a, scored[0][1], k), True
+
+
+def confident(img, corners, found):
+    """True when auto-detection is trustworthy enough to skip the editor: a card was actually found, and
+    its quad is a sane card-shaped rectangle of reasonable size (not a wild trapezoid, not tiny, aspect
+    near the real card ratio). Used by the auto-process flow to decide 'straighten now' vs 'needs adjusting'."""
+    if not found:
+        return False
+    q = np.asarray(corners, float)
+    if q.shape != (4, 2):
+        return False
+    side = lambda i, j: float(np.hypot(q[i][0] - q[j][0], q[i][1] - q[j][1]))
+    top, bottom, left, right = side(0, 1), side(3, 2), side(0, 3), side(1, 2)
+    w, h = (top + bottom) / 2.0, (left + right) / 2.0
+    if min(w, h) < 180:                                       # too small to trust
+        return False
+    if max(top, bottom) > 1.35 * max(1.0, min(top, bottom)):  # opposite sides wildly unequal = skewed quad
+        return False
+    if max(left, right) > 1.35 * max(1.0, min(left, right)):
+        return False
+    lo, hi = sorted((w, h))
+    ratio = hi / lo if lo else 0.0
+    card = CARD_W / CARD_H                                     # ~1.593 (ISO ID-1)
+    return 0.80 * card <= ratio <= 1.20 * card                # ~1.27 .. 1.91
 
 
 def _bbox(q):
@@ -323,7 +394,16 @@ def enhance(card, p):
     if p["sat"]:
         card = ImageEnhance.Color(card).enhance(1 + p["sat"] / 100)
     if p["sharp"]:
-        card = card.filter(ImageFilter.UnsharpMask(radius=1.6, percent=int(p["sharp"] * 2), threshold=2))
+        # Adaptive: a card cut from a vector / 600-dpi PDF is already crisp, so sharpening it only paints a
+        # white halo round the text (looks harsh, less original). Damp the amount by how sharp it already is -
+        # near zero for crisp sources, full strength for a genuinely soft phone photo. Also a tighter radius /
+        # higher threshold so what sharpening does happen leaves no visible outline.
+        import cv2
+        acut = cv2.Laplacian(np.asarray(card.convert("L")), cv2.CV_64F).var()   # existing edge crispness
+        damp = max(0.0, min(1.0, (1600.0 - acut) / 1200.0))                     # vector PDF ~0, soft photo ~1
+        amt = int(round(p["sharp"] * 2 * damp))
+        if amt:
+            card = card.filter(ImageFilter.UnsharpMask(radius=1.0, percent=amt, threshold=3))
     return card
 
 
@@ -356,10 +436,37 @@ def clean_frame(card, band_frac=0.05):
     return Image.fromarray(a)
 
 
+def _square_corners(card, rad_frac=0.07, thr=234):
+    """A card cut from a PDF has rounded corners (white at the 4 corners). Before the edge expansion,
+    fill just those corner-white patches with the card's own colour (inpaint), so pad_edges extends a
+    clean coloured edge instead of smearing white outward. Only the corner regions are touched - the
+    photo / QR / interior and the straight edges are left exactly as they are."""
+    import cv2
+    a = np.asarray(card.convert("RGB")).copy()
+    H, W = a.shape[:2]
+    rad = int(rad_frac * min(H, W))
+    white = (a > thr).all(2)
+    mask = np.zeros((H, W), np.uint8)
+    for cy, cx in ((0, 0), (0, W - 1), (H - 1, 0), (H - 1, W - 1)):
+        y0, y1 = max(0, cy - rad), min(H, cy + rad + 1)
+        x0, x1 = max(0, cx - rad), min(W, cx + rad + 1)
+        mask[y0:y1, x0:x1][white[y0:y1, x0:x1]] = 255
+    if mask.any():
+        a = cv2.inpaint(a, mask, 3, cv2.INPAINT_TELEA)
+    return Image.fromarray(a)
+
+
 def make(img, state, size=(CARD_W, CARD_H)):
-    """Everything for one side: straighten, (optionally) remove a printed frame, then colours."""
+    """Everything for one side: straighten, (optionally) remove a printed frame, colours, and - for card
+    types that use it (ration) - the same edge expansion as the template: shrink the card a little and
+    extend its edge colours outward, so a card cut from a PDF gets the shop's standard border spacing."""
     st = {**DEFAULTS, **(state or {})}
     card = warp(img, st["corners"], st["rot"], st["trim"], size)
     if st.get("deframe"):
         card = clean_frame(card)
-    return enhance(card, st)
+    card = enhance(card, st)
+    edge = st.get("edge", 1.0)
+    if edge and edge < 0.999:
+        import make_cards
+        card = make_cards.pad_edges(_square_corners(card), edge)
+    return card

@@ -150,6 +150,9 @@ button.mini { border: 0; background: none; padding: 0; font: inherit; cursor: po
 .droptile b { font-size: 13.5px; }
 .droptile.over { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 3px var(--ring); transform: scale(1.03); }
 .droptile * { pointer-events: none; }
+.flip .fix-badge { position: absolute; left: 8px; bottom: 8px; z-index: 3; background: #c2410c; color: #fff;
+  font-size: 10.5px; font-weight: 700; letter-spacing: .2px; padding: 2px 7px; border-radius: 999px;
+  box-shadow: var(--shadow-1); pointer-events: none; }
 .side { border-right: 1px solid var(--line); background: var(--surface); overflow: auto; display: flex; flex-direction: column; }
 .main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 
@@ -590,6 +593,7 @@ select.text { appearance: auto; }
     <main class="main">
       <section class="addbar" aria-label="Add PDFs">
         <input type="file" id="fileInput" accept="application/pdf,.pdf" multiple hidden>
+        <input type="file" id="scanInput" accept="image/*,application/pdf,.pdf" multiple hidden>
         <div class="add-row">
           <div class="add-lead"><span class="rn"><b>Add PDFs</b><button class="btn quiet" id="renameTypes" title="Give the card types your own names"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></svg>Rename types</button><span id="renameActs" hidden><button class="btn quiet" id="renameReset" title="Back to the standard names">Standard names</button><button class="btn quiet" id="renameCancel">Cancel</button><button class="btn primary" id="renameSave">Save names</button></span></span><span>Click a card type to choose files &ndash; or drag PDFs onto the page and drop them on a card type</span></div>
           <div class="add-meta">
@@ -651,8 +655,12 @@ select.text { appearance: auto; }
               <div class="sctl sw"><span class="hint" id="sAutoTxt"></span><input type="checkbox" id="sAuto" data-dirty></div>
             </div>
             <div class="srow">
-              <div class="slab"><label for="sLook">Print look &ndash; Landscape</label><p>Give every card the clean, bright Epson &ldquo;Landscape&rdquo; look on print, download and save &ndash; so you set the printer&rsquo;s own Auto Correction to <b>Off</b> and get the same colour every time.</p></div>
+              <div class="slab"><label for="sLook">Print look &ndash; Landscape</label><p>Give every PVC card the clean, bright Epson &ldquo;Landscape&rdquo; look on print, download and save (laminated sheets and passport photos always print their true colours) &ndash; so you set the printer&rsquo;s own Auto Correction to <b>Off</b> and get the same colour every time.</p></div>
               <div class="sctl sw"><span class="hint" id="sLookTxt"></span><input type="checkbox" id="sLook" data-dirty></div>
+            </div>
+            <div class="srow">
+              <div class="slab"><label for="sLookStyle">Print look style</label><p><b>Natural</b> only evens out the brightness &ndash; each card keeps its true colours (no added saturation). The Adjust window always shows the card exactly as it will print. <b>Vivid</b> is the earlier, punchier look. The PAN back always shows its true colour either way.</p></div>
+              <div class="sctl"><select id="sLookStyle" class="text" data-dirty><option value="natural">Natural &ndash; true colours</option><option value="vivid">Vivid &ndash; the earlier look</option></select></div>
             </div>
           </div>
         </section>
@@ -1029,7 +1037,7 @@ async function fillFromEpds(j, box) {
 $('#types').addEventListener('click', e => {
   if (renaming) return;                        // typing a new name - never open the file picker
   if (e.target.closest('[data-tool="passport"]')) { openPassport(); return; }
-  if (e.target.closest('[data-tool="scan"]')) { openTool('Card scan', '/scan?embed=1'); return; }
+  if (e.target.closest('[data-tool="scan"]')) { $('#scanInput').click(); return; }
   const b = e.target.closest('.tchip[data-k]'); if (!b) return;
   if (b.dataset.k === 'ration') { openRation(); return; }
   cardType = b.dataset.k; $('#fileInput').click();
@@ -1118,6 +1126,7 @@ const lookTxt = () => { $('#sLookTxt').textContent = $('#sLook').checked ? 'On' 
 function fillSettingsForm() {
   $('#sFolder').value = settings.save_folder; $('#sAuto').checked = !!settings.auto_save; $('#sPattern').value = settings.name_pattern;
   $('#sLook').checked = settings.print_look !== false;
+  $('#sLookStyle').value = settings.look_style === 'vivid' ? 'vivid' : 'natural';
   setExt(settings.extension); updatePreview(); autoTxt(); lookTxt();
 }
 function setDirty(v) {
@@ -1185,7 +1194,8 @@ $('#saveSettings').onclick = async () => {
   const old = settings.name_pattern;
   try {
     Object.assign(settings, await api('/api/settings', {save_folder: $('#sFolder').value.trim(), auto_save: $('#sAuto').checked,
-      name_pattern: $('#sPattern').value.trim() || DEFAULT_PATTERN, extension: curExt(), print_look: $('#sLook').checked}));
+      name_pattern: $('#sPattern').value.trim() || DEFAULT_PATTERN, extension: curExt(), print_look: $('#sLook').checked,
+      look_style: $('#sLookStyle').value}));
     $('#destPath').textContent = settings.save_folder; $('#destPath').title = settings.save_folder; $('#autoPill').hidden = !settings.auto_save;
     if (old !== settings.name_pattern) jobs.forEach(j => (j.sides || []).forEach(s => { if (!j.edited[s]) j.names[s] = applyPattern(settings.name_pattern, j, s); }));
     setDirty(false); render(); toast('Settings saved');
@@ -1240,6 +1250,10 @@ window.addEventListener('message', e => {
 $('#fileInput').onchange = e => {
   const files = [...e.target.files]; e.target.value = '';
   if (files.length && addFiles(files, cardType) && cardType === 'ration') $('#rationOv').classList.remove('open');
+};
+$('#scanInput').onchange = e => {
+  const files = [...e.target.files]; e.target.value = '';
+  if (files.length) addScans(files);
 };
 const dropOv = $('#dropOv'); let dragDepth = 0;
 const hasFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
@@ -1298,6 +1312,39 @@ async function processJob(j, file, password) {
     if (settings.auto_save) await saveItems(itemsOf(j), true);
   } catch (e) { j.state = 'error'; j.error = e.message; render(); }
 }
+/* Card scan behaves like the other types: drop/choose image(s) or PDF(s) and each flows straight into the
+   exports via /api/scan/auto (auto-detect + straighten). Ones detection isn't sure about land flagged
+   "Needs adjusting" with an Adjust button that opens the normal scan editor. */
+function addScans(files, type = 'scan') {
+  const list = [...files].filter(f => /\.(jpe?g|png|webp|bmp|pdf)$/i.test(f.name));
+  if (!list.length) { toast('Choose an image or PDF of the card', {error: true}); return false; }
+  if (list.length > 1) toast(`${list.length} cards added – processing one after another`);
+  for (const f of list) {
+    const j = {key: Math.random().toString(36).slice(2), source: f.name.replace(/\.[^.]+$/, ''), state: 'waiting',
+               names: {}, edited: {}, type, file: f, side: 'Front', scan: true};
+    jobs.unshift(j); queue = queue.then(() => processScanJob(j, f));
+  }
+  if (tab !== 'all' && tab !== type) tab = 'all';
+  render();
+  return true;
+}
+async function processScanJob(j, file) {
+  j.state = 'working'; j.error = ''; render();
+  const fd = new FormData(); fd.append('file', file); fd.append('card_type', j.type);
+  try {
+    const r = await fetch('/api/scan/auto', {method: 'POST', body: fd});
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || `Failed (${r.status})`);
+    Object.assign(j, {job: data.job, sides: data.sides, state: 'done', usedType: data.type, details: data.details || {},
+                      ref: data.ref, hasPhoto: data.has_photo, pdf: !!data.has_pdf, ration: data.ration || null,
+                      doneAt: new Date(), file: null, photoBox: data.photo_box || {}, adjust: data.adjust || {},
+                      hologram: data.hologram || null, panFront: data.pan_front || null, scan: true,
+                      needsEdit: !!data.needs_edit});
+    j.sides.forEach(s => j.names[s] = applyPattern(settings.name_pattern, j, s));
+    render();
+    if (settings.auto_save) await saveItems(itemsOf(j), true);
+  } catch (e) { j.state = 'error'; j.error = e.message; render(); }
+}
 
 /* ---------- history (kept on the server, survives refresh / restart) ---------- */
 function fromServer(d) {
@@ -1305,7 +1352,7 @@ function fromServer(d) {
     job: d.job, sides: d.sides, usedType: d.type, scan: !!d.scan, details: d.details || {}, ref: d.ref, hasPhoto: !!d.has_photo, pdf: !!d.has_pdf,
     ration: d.ration || null, doneAt: d.done_at ? new Date(d.done_at) : null, saved: !!d.saved, v: d.v || 0,
     photoBox: d.photo_box || {}, adjust: d.adjust || {}, hologram: d.hologram || null, panFront: d.pan_front || null,
-    names: {}, edited: {...(d.edited || {})}};
+    needsEdit: !!d.needs_edit, names: {}, edited: {...(d.edited || {})}};
   j.sides.forEach(s => j.names[s] = j.edited[s] && d.names?.[s] ? d.names[s] : applyPattern(settings.name_pattern, j, s));
   return j;
 }
@@ -1415,7 +1462,8 @@ $('#stAttnBtn').onclick = () => { tab = 'attention'; render(); };
 
 /* ---------- filtering ---------- */
 const typeOf = j => j.usedType || (j.type !== 'auto' ? j.type : null);
-const needsAction = j => j.state === 'error' || j.state === 'locked';
+const needsFix = j => j.state === 'done' && j.scan && j.needsEdit;   // auto-cropped but detection was unsure
+const needsAction = j => j.state === 'error' || j.state === 'locked' || needsFix(j);
 function matches(j) {
   if (tab === 'attention' && !needsAction(j)) return false;
   if (tab !== 'all' && tab !== 'attention' && typeOf(j) !== tab) return false;
@@ -1470,6 +1518,7 @@ function flipHtml(j) {
   const edited = Object.keys(j.adjust || {}).length > 0;
   return `<div class="flip ${back ? 'back' : ''} ${sheet ? 'sheet' : ''}" data-act="zoom" data-key="${j.key}" title="Open the card – preview, adjust photo${j.panFront ? ', PAN front' : ''}">
       <span class="side-tag">${esc(sheet ? s : back ? 'Back' : 'Front')}${edited ? '<i class="ed-dot" title="Adjusted"></i>' : ''}</span>
+      ${needsFix(j) ? '<span class="fix-badge" title="Auto-crop wasn\'t sure of the edges – click Adjust to check">Needs adjusting</span>' : ''}
       <div class="in">${sheet ? `<div class="face f"><img src="${img(j, s)}" alt="${esc(s)}" loading="lazy"></div>`
         : `<div class="face f"><img src="${img(j, 'Front')}" alt="Front" loading="lazy"></div>${hasBack ? `<div class="face b"><img src="${img(j, 'Back')}" alt="Back" loading="lazy"></div>` : ''}`}</div>
       ${back && j.hologram ? holoBar(j) : ''}
@@ -1480,7 +1529,7 @@ function actsHtml(j, grid) {
   if (j.state === 'done') return `
     <button class="btn ${grid ? '' : 'lg'}" data-act="save" data-key="${j.key}" title="Save front + back to the save folder">${SVG.save}<span class="lbl-s">Save</span></button>
     ${CPS.rowActions.filter(a => !a.panel && (!a.when || a.when(CPS.jobView(j)))).map(a => `<button class="btn ${grid ? '' : 'lg'}" data-act="plugin" data-pa="${esc(a.id)}" data-key="${j.key}" title="${esc(a.title || a.label)}">${a.icon || ''}<span class="lbl-s">${esc(a.label)}</span></button>`).join('')}
-    ${isPassport(j) || j.scan ? `<button class="btn ${grid ? '' : 'lg'}" data-act="${j.scan ? 'scanedit' : 'ppedit'}" data-key="${j.key}" title="${j.scan ? 'Edit the scan: corners, colours, back side, name' : 'Edit the photo, border or name'}">${EDIT_ICON}<span class="lbl-s">Edit</span></button>` : ''}
+    ${isPassport(j) || j.scan ? `<button class="btn ${j.scan && needsFix(j) ? 'primary' : ''} ${grid ? '' : 'lg'}" data-act="${j.scan ? 'scanedit' : 'ppedit'}" data-key="${j.key}" title="${j.scan ? (needsFix(j) ? 'Adjust the edges: the auto-crop was unsure' : 'Edit the scan: corners, colours, back side, name') : 'Edit the photo, border or name'}">${EDIT_ICON}<span class="lbl-s">${j.scan && needsFix(j) ? 'Adjust' : 'Edit'}</span></button>` : ''}
     ${j.pdf ? `<button class="btn primary ${grid ? '' : 'lg'}" data-act="pdf" data-key="${j.key}" title="${isPassport(j) ? 'Download the 6 × 4 inch PDF' : 'Download the print-quality PDF (all sheets)'}">${SVG.down}PDF</button>`
             : `${j.scan ? '' : `<button class="btn ${grid ? '' : 'lg'}" data-act="a4win" data-key="${j.key}" title="A4 page: front and back side by side, real size, rounded corners – save or print">${A4_ICON}<span class="lbl-s">A4</span></button>`}
                <button class="btn primary ${grid ? '' : 'lg'}" data-act="both" data-key="${j.key}" title="Download front + back JPEGs">${SVG.down}Download</button>`}
